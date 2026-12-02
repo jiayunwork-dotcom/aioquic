@@ -50,5 +50,8 @@ Events
     .. autoclass:: StreamDataReceived
         :members:
 
+    .. autoclass:: StreamReassemblyLimitReached
+        :members:
+
     .. autoclass:: StreamReset
         :members:

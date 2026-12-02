@@ -206,6 +206,60 @@ def encode_transport_parameters(parameters: QuicTransportParameters) -> bytes:
     return buf.data
 
 
+def encode_stream_frame(
+    stream_id: int, data: bytes, offset: int = 0, fin: bool = False
+) -> bytes:
+    """
+    Build a STREAM frame payload (frame type, stream id, offset, length, data).
+    """
+    frame_type = QuicFrameType.STREAM_BASE | 2 | 4  # OFF and LEN present
+    if fin:
+        frame_type |= 1
+    return (
+        encode_uint_var(frame_type)
+        + encode_uint_var(stream_id)
+        + encode_uint_var(offset)
+        + encode_uint_var(len(data))
+        + data
+    )
+
+
+def receive_stream_frame(
+    connection,
+    stream_id: int,
+    data: bytes,
+    offset: int = 0,
+    fin: bool = False,
+):
+    """
+    Feed a STREAM frame to a connection, including the flow-control
+    accounting performed by `_handle_stream_frame`.
+    """
+    frame_type = QuicFrameType.STREAM_BASE
+    connection._assert_stream_can_receive(frame_type, stream_id)
+    stream = connection._get_or_create_stream(frame_type, stream_id)
+    length = len(data)
+    newly_received = max(0, offset + length - stream.receiver.highest_offset)
+    assert offset + length <= stream.max_stream_data_local
+    assert (
+        connection._local_max_data.used + newly_received
+        <= connection._local_max_data.value
+    )
+    connection._payload_received(
+        client_receive_context(connection),
+        encode_stream_frame(stream_id, data, offset=offset, fin=fin),
+    )
+    connection._local_max_data.used += newly_received
+
+
+def drain_events(connection):
+    """
+    Consume and discard every event currently queued on a connection.
+    """
+    while connection.next_event() is not None:
+        pass
+
+
 def sequence_numbers(connection_ids):
     return list(map(lambda x: x.sequence_number, connection_ids))
 
@@ -3116,6 +3170,368 @@ class QuicConnectionTest(TestCase):
                 self.assertFalse(client._stream_can_send(off + 3))
                 self.assertFalse(server._stream_can_receive(off + 3))
                 self.assertTrue(server._stream_can_send(off + 3))
+
+    def test_stream_reassembly_configuration_invalid(self):
+        for value in [True, False, -1, "16", 1.5]:
+            with self.assertRaises(ValueError) as cm:
+                QuicConnection(
+                    configuration=QuicConfiguration(
+                        is_client=True, max_stream_reassembly_bytes=value
+                    )
+                )
+            self.assertEqual(
+                str(cm.exception),
+                "max_stream_reassembly_bytes must be a non-negative integer or None",
+            )
+
+    def test_stream_reassembly_bytes_property(self):
+        # disabled by default
+        with client_and_server() as (client, server):
+            self.assertEqual(client.stream_reassembly_bytes, 0)
+            self.assertEqual(server.stream_reassembly_bytes, 0)
+
+        # an explicit limit is exposed read-only
+        with client_and_server(
+            client_options={"max_stream_reassembly_bytes": 16},
+            server_options={"max_stream_reassembly_bytes": 0},
+        ) as (client, server):
+            self.assertEqual(client.stream_reassembly_bytes, 16)
+            self.assertEqual(server.stream_reassembly_bytes, 0)
+            with self.assertRaises(AttributeError):
+                client.stream_reassembly_bytes = 32
+
+    def test_stream_reassembly_in_order_delivery_is_free(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 4}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # in-order data is delivered immediately and never consumes budget,
+            # even though it is far larger than the limit
+            receive_stream_frame(server, 0, b"0123456789012345")
+
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"0123456789012345")
+            self.assertFalse(event.end_stream)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            self.assertIsNone(server.next_event())
+
+    def test_stream_reassembly_equal_to_limit_is_accepted(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 8}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # a frame which buffers exactly the limit is accepted
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+
+            self.assertEqual(server._stream_reassembly_used, 8)
+            stream = server._streams[0]
+            self.assertEqual(stream.receiver.buffered, 8)
+            self.assertFalse(stream.receiver.reassembly_stopped)
+            self.assertIsNone(server.next_event())
+
+            # one more buffered byte exceeds the limit
+            receive_stream_frame(server, 0, b"abcd", offset=16)
+            self._assert_stream_reassembly_limit_reached(server, stream_id=0)
+
+    def test_stream_reassembly_overlap_counted_once(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 16}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # buffer 8 bytes at offset 8
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+
+            # an overlapping frame adds only 4 new buffered bytes, the limit
+            # is not exceeded
+            receive_stream_frame(server, 0, b"456789012345", offset=4)
+            self.assertEqual(server._stream_reassembly_used, 12)
+            stream = server._streams[0]
+            self.assertFalse(stream.receiver.reassembly_stopped)
+            self.assertIsNone(server.next_event())
+
+            # a retransmission adds nothing
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 12)
+            self.assertIsNone(server.next_event())
+
+            # filling the gap delivers the data and releases the budget
+            receive_stream_frame(server, 0, b"0123", offset=0)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"0123456789012345")
+            self.assertIsNone(server.next_event())
+
+    def test_stream_reassembly_gap_and_fin_are_free(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 16}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # a FIN-only frame beyond the current offset buffers nothing
+            receive_stream_frame(server, 0, b"", offset=16, fin=True)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            self.assertIsNone(server.next_event())
+
+            # data filling the stream up to the FIN is delivered in order
+            receive_stream_frame(server, 0, b"0123456789012345")
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"0123456789012345")
+            self.assertTrue(event.end_stream)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            self.assertIsNone(server.next_event())
+
+    def test_stream_reassembly_zero_limit_stops_on_gap(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 0}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # any buffered byte exceeds a zero limit, but in-order data is free
+            receive_stream_frame(server, 0, b"0123")
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"0123")
+
+            # a frame requiring buffering trips the limit
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self._assert_stream_reassembly_limit_reached(server, stream_id=0)
+            self.assertTrue(server._streams[0].receiver.reassembly_stopped)
+
+    def test_stream_reassembly_budget_is_shared(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 12}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # two streams each buffer 8 bytes; the second frame makes the total
+            # exceed the limit, so its stream is stopped and keeps nothing
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            receive_stream_frame(server, 4, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+            # the second stream which made the total exceed the limit is stopped
+            self._assert_stream_reassembly_limit_reached(server, stream_id=4)
+            # the first stream is untouched
+            self.assertFalse(server._streams[0].receiver.reassembly_stopped)
+            self.assertEqual(server._streams[0].receiver.buffered, 8)
+
+    def test_stream_reassembly_limit_stops_stream(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 8}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # the client opens the bidirectional stream so both sides have state
+            client.send_stream_data(0, b"")
+            roundtrip(client, server)
+            drain_events(client)
+            drain_events(server)
+
+            # buffer 8 bytes, exactly at the limit
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+
+            # a frame which fills part of the gap but leaves more data buffered
+            # than the limit: it is not delivered at all, and the stream stops
+            receive_stream_frame(server, 0, b"01234567", offset=4)
+            self._assert_stream_reassembly_limit_reached(server, stream_id=0)
+            stream = server._streams[0]
+            self.assertTrue(stream.receiver.reassembly_stopped)
+            self.assertEqual(stream.receiver.buffered, 0)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            self.assertTrue(stream.receiver.stop_pending)
+
+            # late frames still obey flow control and the final size, but are
+            # neither buffered nor delivered
+            receive_stream_frame(
+                server, 0, b"0123456789012345", offset=0, fin=True
+            )
+            self.assertEqual(stream.receiver.buffered, 0)
+            self.assertEqual(server._stream_reassembly_used, 0)
+            # flow control bookkeeping is kept up to date
+            self.assertEqual(stream.receiver.highest_offset, 16)
+            self.assertFalse(stream.receiver.is_finished)
+            self.assertIsNone(server.next_event())
+
+            # a frame beyond the final size still triggers a connection error
+            with self.assertRaises(QuicConnectionError) as cm:
+                server._handle_stream_frame(
+                    client_receive_context(server),
+                    QuicFrameType.STREAM_BASE | 7,
+                    Buffer(
+                        data=encode_uint_var(0)
+                        + encode_uint_var(16)
+                        + encode_uint_var(1)
+                        + b"X"
+                    ),
+                )
+            self.assertEqual(cm.exception.error_code, QuicErrorCode.FINAL_SIZE_ERROR)
+
+            # a STOP_SENDING frame with code 0x1F00 is sent, once. Only the
+            # server-to-client leg is performed, as the client would otherwise
+            # react by resetting the stream (per RFC 9000)
+            self.assertEqual(transfer(server, client), 1)
+            self.assertEqual(transfer(server, client), 0)
+            client_log = client.configuration.quic_logger.to_dict()
+            stop_frames = [
+                frame
+                for event in client_log["traces"][0]["events"]
+                for frame in event.get("data", {}).get("frames", [])
+                if frame.get("frame_type") == "stop_sending"
+            ]
+            self.assertEqual(len(stop_frames), 1)
+            self.assertEqual(stop_frames[0]["error_code"], 0x1F00)
+            self.assertEqual(stop_frames[0]["stream_id"], 0)
+            drain_events(client)
+
+            # the client's receive direction and other streams keep working
+            server.send_stream_data(0, b"hello back")
+            self.assertEqual(transfer(server, client), 1)
+            event = client.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"hello back")
+
+    def test_stream_reassembly_limit_event_delivered_once(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 4}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # exceed the limit
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self._assert_stream_reassembly_limit_reached(server, stream_id=0)
+
+            # further out-of-order frames do not produce more events
+            receive_stream_frame(server, 0, b"abcd", offset=16)
+            receive_stream_frame(server, 0, b"efgh", offset=20)
+            self.assertIsNone(server.next_event())
+
+    def test_stream_reassembly_reset_releases_budget(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 16}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # buffer 8 bytes on stream 0
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+
+            # a valid RESET_STREAM releases the budget and is delivered
+            server._handle_reset_stream_frame(
+                client_receive_context(server),
+                QuicFrameType.RESET_STREAM,
+                Buffer(
+                    data=encode_uint_var(0)
+                    + encode_uint_var(0x1F00)
+                    + encode_uint_var(16)
+                ),
+            )
+            self.assertEqual(server._stream_reassembly_used, 0)
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamReset)
+            self.assertEqual(event.stream_id, 0)
+            self.assertEqual(event.error_code, 0x1F00)
+
+    def test_stream_reassembly_peer_reset_same_code_does_not_stop(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 16}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # buffer 8 bytes
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+
+            # the peer resetting the stream with the same code is a normal reset,
+            # not the reassembly-limit rule
+            server._handle_reset_stream_frame(
+                client_receive_context(server),
+                QuicFrameType.RESET_STREAM,
+                Buffer(
+                    data=encode_uint_var(0)
+                    + encode_uint_var(0x1F00)
+                    + encode_uint_var(16)
+                ),
+            )
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamReset)
+            self.assertEqual(event.error_code, 0x1F00)
+            # the stream itself is not removed until it is fully finished
+            self.assertIn(0, server._streams)
+            self.assertTrue(server._streams[0].receiver.is_finished)
+            self.assertFalse(server._streams[0].receiver.reassembly_stopped)
+
+    def test_stream_reassembly_connection_termination_releases_budget(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 16}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            self.assertEqual(server._stream_reassembly_used, 8)
+
+            # terminate the connection
+            server.close()
+            roundtrip_until_done(client, server)
+            server.handle_timer(server.get_timer())
+
+            self.assertEqual(server._stream_reassembly_used, 0)
+            event = server.next_event()
+            self.assertEqual(type(event), events.ConnectionTerminated)
+
+    def test_stream_reassembly_send_direction_unaffected(self):
+        with client_and_server(
+            server_options={"max_stream_reassembly_bytes": 8}
+        ) as (client, server):
+            drain_events(client)
+            drain_events(server)
+            # the client opens the bidirectional stream so both sides have state
+            client.send_stream_data(0, b"")
+            roundtrip(client, server)
+            drain_events(client)
+            drain_events(server)
+
+            # the server's receive direction on stream 0 gets stopped when a
+            # frame filling part of the gap grows the buffered data past the
+            # limit
+            receive_stream_frame(server, 0, b"89012345", offset=8)
+            receive_stream_frame(server, 0, b"01234567", offset=4)
+            self._assert_stream_reassembly_limit_reached(server, stream_id=0)
+
+            # the server can still send data back on the bidirectional stream:
+            # STOP_SENDING only shuts the server's receive direction down.
+            # Flush the STOP_SENDING one-way so the client does not react by
+            # resetting its sending direction.
+            transfer(server, client)
+            drain_events(client)
+            server.send_stream_data(0, b"hello back")
+            self.assertEqual(transfer(server, client), 1)
+            event = client.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"hello back")
+
+            # other streams are unaffected
+            client.send_stream_data(4, b"")
+            roundtrip(client, server)
+            drain_events(client)
+            drain_events(server)
+            receive_stream_frame(server, 4, b"in order")
+            event = server.next_event()
+            self.assertEqual(type(event), events.StreamDataReceived)
+            self.assertEqual(event.data, b"in order")
+
+    def _assert_stream_reassembly_limit_reached(self, connection, stream_id):
+        event = connection.next_event()
+        self.assertEqual(type(event), events.StreamReassemblyLimitReached)
+        self.assertEqual(event.stream_id, stream_id)
+        # the event is delivered only once
+        self.assertIsNone(connection.next_event())
 
     def test_version_negotiation_fail(self):
         client = create_standalone_client(self)

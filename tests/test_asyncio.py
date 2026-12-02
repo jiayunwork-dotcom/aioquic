@@ -3,15 +3,22 @@ import binascii
 import contextlib
 import random
 import socket
+import unittest
 from unittest import TestCase, skipIf
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives import serialization
+
+from aioquic import tls
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.asyncio.server import serve
+from aioquic.buffer import encode_uint_var
+from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection, QuicReceiveContext
 from aioquic.quic.logger import QuicLogger
-from cryptography.hazmat.primitives import serialization
+from aioquic.quic.packet import QuicFrameType
 
 from .utils import (
     SERVER_CACERTFILE,
@@ -456,6 +463,129 @@ class HighLevelTest(TestCase):
         )
         server.datagram_received(binascii.unhexlify("c00000000080"), ("1.2.3.4", 1234))
         server.close()
+
+    def _create_protocol_with_transport(self, configuration):
+        quic = QuicConnection(configuration=configuration)
+        protocol = QuicConnectionProtocol(quic)
+        transport = unittest.mock.Mock(spec=asyncio.DatagramTransport)
+        protocol.connection_made(transport)
+        return protocol
+
+    def test_stream_reassembly_limit_reader_exception(self):
+        """
+        When the reassembly limit is reached on a stream the application has
+        already started reading, the StreamReader raises a BufferError,
+        including for reads already suspended.
+        """
+        async def run():
+            configuration = QuicConfiguration(is_client=True)
+            protocol = self._create_protocol_with_transport(configuration)
+            quic = protocol._quic
+
+            # the application receives data and starts a suspended read
+            quic._events.append(
+                events.StreamDataReceived(
+                    data=b"hello", end_stream=False, stream_id=0
+                )
+            )
+            protocol._process_events()
+            reader = protocol._stream_readers[0]
+            self.assertEqual(await reader.read(5), b"hello")
+            pending = asyncio.ensure_future(reader.read())
+            await asyncio.sleep(0)
+            self.assertFalse(pending.done())
+
+            # the reassembly limit is reached
+            quic._events.append(events.StreamReassemblyLimitReached(stream_id=0))
+            protocol._process_events()
+            with self.assertRaises(BufferError):
+                await pending
+
+            # further reads keep raising
+            with self.assertRaises(BufferError):
+                await reader.read()
+
+        asyncio.run(run())
+
+    def test_stream_reassembly_limit_no_reader_no_handler(self):
+        """
+        If no StreamReader exists for the stream yet, the stream handler must
+        not be called and no error is raised.
+        """
+        async def run():
+            configuration = QuicConfiguration(is_client=True)
+            handler = unittest.mock.Mock()
+            protocol = QuicConnectionProtocol(
+                QuicConnection(configuration=configuration), stream_handler=handler
+            )
+            transport = unittest.mock.Mock(spec=asyncio.DatagramTransport)
+            protocol.connection_made(transport)
+
+            protocol._quic._events.append(
+                events.StreamReassemblyLimitReached(stream_id=0)
+            )
+            protocol._process_events()
+
+            handler.assert_not_called()
+            self.assertNotIn(0, protocol._stream_readers)
+
+        asyncio.run(run())
+
+    @asynctest
+    async def test_stream_reassembly_limit_end_to_end(self):
+        """
+        A QuicConnectionProtocol whose connection trips the reassembly limit
+        delivers a BufferError on the stream's StreamReader.
+        """
+        def stream_frame(stream_id, data, offset=0, fin=False):
+            frame_type = QuicFrameType.STREAM_BASE | 2 | 4
+            if fin:
+                frame_type |= 1
+            return (
+                encode_uint_var(frame_type)
+                + encode_uint_var(stream_id)
+                + encode_uint_var(offset)
+                + encode_uint_var(len(data))
+                + data
+            )
+
+        configuration = QuicConfiguration(
+            is_client=False, max_stream_reassembly_bytes=4
+        )
+        configuration.load_cert_chain(SERVER_CERTFILE, SERVER_KEYFILE)
+        quic = QuicConnection(
+            configuration=configuration,
+            original_destination_connection_id=bytes(8),
+        )
+        handler = unittest.mock.Mock()
+        protocol = QuicConnectionProtocol(quic, stream_handler=handler)
+        transport = unittest.mock.Mock(spec=asyncio.DatagramTransport)
+        protocol.connection_made(transport)
+
+        context = QuicReceiveContext(
+            epoch=tls.Epoch.ONE_RTT,
+            host_cid=bytes(8),
+            network_path=None,
+            quic_logger_frames=[],
+            time=0.0,
+            version=None,
+        )
+        quic._payload_received(context, stream_frame(0, b"ping"))
+        protocol._process_events()
+        handler.assert_called_once()
+        reader = protocol._stream_readers[0]
+        self.assertEqual(await reader.read(4), b"ping")
+
+        # a suspended read fails with BufferError once the limit is tripped:
+        # a frame at offset 8 buffers 8 bytes, beyond the 4-byte limit
+        pending = asyncio.ensure_future(reader.read())
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        quic._payload_received(context, stream_frame(0, b"89012345", offset=8))
+        protocol._process_events()
+        with self.assertRaises(BufferError):
+            await pending
+        self.assertIsInstance(reader._exception, BufferError)
 
     @asynctest
     async def test_combined_key(self):

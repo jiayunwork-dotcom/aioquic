@@ -65,6 +65,16 @@ class QuicConfiguration:
     Per-stream flow control limit.
     """
 
+    max_stream_reassembly_bytes: Optional[int] = None
+    """
+    The maximum total number of bytes that can be held in receive stream
+    reassembly buffers across a single connection, waiting for missing data
+    before they can be delivered.
+
+    If `None` (the default), no limit is enforced and the historical behavior
+    is retained. Otherwise, this must be a non-negative integer.
+    """
+
     quic_logger: Optional[QuicLogger] = None
     """
     The :class:`~aioquic.quic.logger.QuicLogger` instance to log events to.

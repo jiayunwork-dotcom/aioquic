@@ -9,17 +9,19 @@ from aioquic.quic.stream import FinalSizeError, QuicStream
 class QuicStreamTest(TestCase):
     def test_receiver_empty(self):
         stream = QuicStream(stream_id=0)
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 0)
+        self.assertEqual(stream.receiver.buffered, 0)
 
         # empty
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 0)
+        self.assertEqual(stream.receiver.buffered, 0)
 
     def test_receiver_ordered(self):
         stream = QuicStream(stream_id=0)
@@ -29,7 +31,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"01234567", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 8)
         self.assertEqual(stream.receiver.highest_offset, 8)
@@ -40,7 +42,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345")),
             StreamDataReceived(data=b"89012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 16)
         self.assertEqual(stream.receiver.highest_offset, 16)
@@ -53,7 +55,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"67890123", end_stream=True, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 24)
         self.assertEqual(stream.receiver.highest_offset, 24)
@@ -62,27 +64,27 @@ class QuicStreamTest(TestCase):
     def test_receiver_unordered(self):
         stream = QuicStream(stream_id=0)
 
-        # add data at offset 8
+        # add data at offset 8: no memory is allocated for the gap
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345")),
             None,
         )
-        self.assertEqual(
-            bytes(stream.receiver._buffer), b"\x00\x00\x00\x00\x00\x00\x00\x0089012345"
-        )
+        self.assertEqual(stream.receiver._chunks, {8: b"89012345"})
         self.assertEqual(list(stream.receiver._ranges), [range(8, 16)])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 16)
+        self.assertEqual(stream.receiver.buffered, 8)
 
         # add data at offset 0
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"0123456789012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 16)
         self.assertEqual(stream.receiver.highest_offset, 16)
+        self.assertEqual(stream.receiver.buffered, 0)
 
     def test_receiver_offset_only(self):
         stream = QuicStream(stream_id=0)
@@ -91,21 +93,21 @@ class QuicStreamTest(TestCase):
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 0)
+        self.assertEqual(stream.receiver.buffered, 0)
 
         # add data at offset 8
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"")), None
         )
-        self.assertEqual(
-            bytes(stream.receiver._buffer), b"\x00\x00\x00\x00\x00\x00\x00\x00"
-        )
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 0)
         self.assertEqual(stream.receiver.highest_offset, 8)
+        self.assertEqual(stream.receiver.buffered, 0)
 
     def test_receiver_already_fully_consumed(self):
         stream = QuicStream(stream_id=0)
@@ -115,7 +117,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             StreamDataReceived(data=b"01234567", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
@@ -124,7 +126,7 @@ class QuicStreamTest(TestCase):
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01234567")),
             None,
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
@@ -132,7 +134,7 @@ class QuicStreamTest(TestCase):
         self.assertEqual(
             stream.receiver.handle_frame(QuicStreamFrame(offset=0, data=b"01")), None
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 8)
 
@@ -150,7 +152,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"89012345", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 16)
 
@@ -173,7 +175,7 @@ class QuicStreamTest(TestCase):
             ),
             StreamDataReceived(data=b"89012345abcdefgh", end_stream=False, stream_id=0),
         )
-        self.assertEqual(bytes(stream.receiver._buffer), b"")
+        self.assertEqual(stream.receiver._chunks, {})
         self.assertEqual(list(stream.receiver._ranges), [])
         self.assertEqual(stream.receiver._buffer_start, 24)
 
@@ -292,6 +294,97 @@ class QuicStreamTest(TestCase):
         with self.assertRaises(FinalSizeError) as cm:
             stream.receiver.handle_reset(final_size=5)
         self.assertEqual(str(cm.exception), "Cannot change final size")
+
+    def test_receiver_buffered_overlap(self):
+        stream = QuicStream(stream_id=0)
+
+        # add data at offset 8
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345"))
+        self.assertEqual(stream.receiver.buffered, 8)
+
+        # add overlapping data, the overlap is only counted once
+        stream.receiver.handle_frame(
+            QuicStreamFrame(offset=4, data=b"456789012345")
+        )
+        self.assertEqual(stream.receiver.buffered, 12)
+        self.assertEqual(
+            stream.receiver._chunks,
+            {4: b"4567", 8: b"89012345"},
+        )
+
+        # a retransmission changes nothing
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345"))
+        self.assertEqual(stream.receiver.buffered, 12)
+
+        # filling the gap delivers everything and frees the budget
+        event = stream.receiver.handle_frame(
+            QuicStreamFrame(offset=0, data=b"0123")
+        )
+        self.assertEqual(
+            event,
+            StreamDataReceived(data=b"0123456789012345", end_stream=False, stream_id=0),
+        )
+        self.assertEqual(stream.receiver.buffered, 0)
+
+    def test_receiver_buffered_fin_is_free(self):
+        stream = QuicStream(stream_id=0)
+
+        # a FIN with no data does not consume any budget
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"", fin=True))
+        self.assertEqual(stream.receiver.buffered, 0)
+        self.assertEqual(stream.receiver._chunks, {})
+
+    def test_receiver_reset_releases_buffered(self):
+        stream = QuicStream(stream_id=0)
+
+        # add data at offset 8
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345"))
+        self.assertEqual(stream.receiver.buffered, 8)
+
+        # a reset releases the buffered data
+        self.assertEqual(
+            stream.receiver.handle_reset(final_size=16),
+            StreamReset(error_code=QuicErrorCode.NO_ERROR, stream_id=0),
+        )
+        self.assertEqual(stream.receiver.buffered, 0)
+        self.assertEqual(stream.receiver._chunks, {})
+        self.assertEqual(list(stream.receiver._ranges), [])
+
+    def test_receiver_stop_reassembly(self):
+        stream = QuicStream(stream_id=0)
+
+        # add data at offset 8
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345"))
+        self.assertEqual(stream.receiver.buffered, 8)
+        self.assertFalse(stream.receiver.reassembly_stopped)
+
+        # stop reassembly: the buffered data is discarded and STOP_SENDING
+        # is requested, but the final size and highest offset are still tracked
+        stream.receiver.stop_reassembly(error_code=0x1F00)
+        self.assertEqual(stream.receiver.buffered, 0)
+        self.assertTrue(stream.receiver.reassembly_stopped)
+        self.assertTrue(stream.receiver.stop_pending)
+
+        # late frames still go through the final size and offset checks
+        stream.receiver.check_frame(QuicStreamFrame(offset=16, data=b"abcdefgh"))
+        self.assertEqual(stream.receiver.highest_offset, 24)
+        stream.receiver.check_frame(
+            QuicStreamFrame(offset=24, data=b"", fin=True)
+        )
+        with self.assertRaises(FinalSizeError):
+            stream.receiver.check_frame(
+                QuicStreamFrame(offset=24, data=b"12345678")
+            )
+
+    def test_receiver_discard_buffered(self):
+        stream = QuicStream(stream_id=0)
+        stream.receiver.handle_frame(QuicStreamFrame(offset=8, data=b"89012345"))
+        self.assertEqual(stream.receiver.buffered, 8)
+
+        stream.receiver.discard_buffered()
+        self.assertEqual(stream.receiver.buffered, 0)
+        self.assertEqual(stream.receiver._chunks, {})
+        self.assertEqual(list(stream.receiver._ranges), [])
 
     def test_receiver_stop(self):
         stream = QuicStream()

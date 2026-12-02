@@ -4,6 +4,9 @@ Changelog
 1.2.0
 -----
 
+* Add a `max_stream_reassembly_bytes` option to
+  :class:`~aioquic.quic.configuration.QuicConfiguration` to cap the amount of
+  data held in receive stream reassembly buffers across a connection.
 * Add support for compatible version handling as defined in :rfc:`9368`.
 * Add support for QUIC Version 2, as defined in :rfc:`9369`.
 * Drop support for draft QUIC versions which were obsoleted by :rfc:`9000`.

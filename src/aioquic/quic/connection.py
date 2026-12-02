@@ -86,6 +86,7 @@ SECRETS_LABELS = [
 ]
 STREAM_FLAGS = 0x07
 STREAM_COUNT_MAX = 0x1000000000000000
+STREAM_REASSEMBLY_ERROR_CODE = 0x1F00
 UDP_HEADER_SIZE = 8
 MAX_PENDING_RETIRES = 100
 MAX_PENDING_CRYPTO = 524288  # in bytes
@@ -262,6 +263,14 @@ class QuicConnection:
             "The smallest allowed maximum datagram size is "
             f"{SMALLEST_MAX_DATAGRAM_SIZE} bytes"
         )
+        if configuration.max_stream_reassembly_bytes is not None and (
+            isinstance(configuration.max_stream_reassembly_bytes, bool)
+            or not isinstance(configuration.max_stream_reassembly_bytes, int)
+            or configuration.max_stream_reassembly_bytes < 0
+        ):
+            raise ValueError(
+                "max_stream_reassembly_bytes must be a non-negative integer or None"
+            )
         if configuration.is_client:
             assert (
                 original_destination_connection_id is None
@@ -371,6 +380,8 @@ class QuicConnection:
         self._streams_blocked_bidi: List[QuicStream] = []
         self._streams_blocked_uni: List[QuicStream] = []
         self._streams_finished: Set[int] = set()
+        self._stream_reassembly_used = 0
+        self._stream_reassembly_limit = configuration.max_stream_reassembly_bytes
         self._version: Optional[int] = None
         self._version_negotiated_compatible = False
         self._version_negotiated_incompatible = False
@@ -461,6 +472,16 @@ class QuicConnection:
     @property
     def original_destination_connection_id(self) -> bytes:
         return self._original_destination_connection_id
+
+    @property
+    def stream_reassembly_bytes(self) -> int:
+        """
+        The configured maximum number of bytes that can be held in receive
+        stream reassembly buffers for this connection.
+
+        Returns `0` when receive stream reassembly limiting is disabled.
+        """
+        return self._stream_reassembly_limit or 0
 
     def change_connection_id(self) -> None:
         """
@@ -1290,6 +1311,10 @@ class QuicConnection:
         self._close_at = None
         for epoch in self._spaces.keys():
             self._discard_epoch(epoch)
+        # release any data waiting for reassembly
+        for stream in self._streams.values():
+            stream.receiver.discard_buffered()
+        self._stream_reassembly_used = 0
         self._events.append(self._close_event)
         self._set_state(QuicConnectionState.TERMINATED)
 
@@ -2145,6 +2170,9 @@ class QuicConnection:
             error_code,
             final_size,
         )
+        # release any data waiting for reassembly
+        if self._stream_reassembly_limit is not None:
+            self._stream_reassembly_used -= stream.receiver.buffered
         try:
             event = stream.receiver.handle_reset(
                 error_code=error_code, final_size=final_size
@@ -2283,7 +2311,39 @@ class QuicConnection:
 
         # process data
         try:
-            event = stream.receiver.handle_frame(frame)
+            if stream.receiver.reassembly_stopped:
+                # the stream's receive reassembly has been disabled: keep
+                # enforcing the final size and flow-control rules, but do not
+                # buffer the data or notify the application
+                stream.receiver.check_frame(frame)
+                event = None
+            else:
+                buffered_before = (
+                    stream.receiver.buffered
+                    if self._stream_reassembly_limit is not None
+                    else 0
+                )
+                event = stream.receiver.handle_frame(frame)
+
+                # update the connection-wide reassembly accounting using the
+                # frame's net occupancy once any deliverable prefix is removed
+                if self._stream_reassembly_limit is not None:
+                    buffered_after = stream.receiver.buffered
+                    self._stream_reassembly_used += buffered_after - buffered_before
+                    if (
+                        self._stream_reassembly_used
+                        > self._stream_reassembly_limit
+                    ):
+                        # the reassembly limit is reached, shut the receive
+                        # direction of the stream down
+                        self._stream_reassembly_used -= stream.receiver.buffered
+                        stream.receiver.stop_reassembly(
+                            error_code=STREAM_REASSEMBLY_ERROR_CODE
+                        )
+                        self._events.append(
+                            events.StreamReassemblyLimitReached(stream_id=stream_id)
+                        )
+                        event = None
         except FinalSizeError as exc:
             raise QuicConnectionError(
                 error_code=QuicErrorCode.FINAL_SIZE_ERROR,

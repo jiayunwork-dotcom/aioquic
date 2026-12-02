@@ -114,6 +114,20 @@ class StreamDataReceived(QuicEvent):
 
 
 @dataclass
+class StreamReassemblyLimitReached(QuicEvent):
+    """
+    The StreamReassemblyLimitReached event is fired when the receive stream
+    reassembly limit is reached on a stream.
+
+    The stream's receive direction is shut down: a STOP_SENDING frame is sent
+    to the peer and no more data or EOF is delivered for the stream.
+    """
+
+    stream_id: int
+    "The ID of the stream whose reassembly limit was reached."
+
+
+@dataclass
 class StreamReset(QuicEvent):
     """
     The StreamReset event is fired when the remote peer resets a stream.

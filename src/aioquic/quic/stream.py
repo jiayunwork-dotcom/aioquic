@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from . import events
 from .packet import (
@@ -34,12 +34,24 @@ class QuicStreamReceiver:
         self.is_finished = False
         self.stop_pending = False
 
-        self._buffer = bytearray()
         self._buffer_start = 0  # the offset for the start of the buffer
+        self._chunks: Dict[int, bytes] = {}  # offset -> data, non-overlapping
         self._final_size: Optional[int] = None
         self._ranges = RangeSet()
+        self._reassembly_stopped = False
         self._stream_id = stream_id
         self._stop_error_code: Optional[int] = None
+
+    @property
+    def buffered(self) -> int:
+        """
+        The number of received bytes which are waiting for missing data to
+        arrive before they can be delivered.
+
+        Overlapping data and retransmissions are only counted once, while
+        gaps and the FIN bit do not consume any budget.
+        """
+        return sum(len(chunk) for chunk in self._chunks.values())
 
     def get_stop_frame(self) -> QuicStopSendingFrame:
         self.stop_pending = False
@@ -51,13 +63,14 @@ class QuicStreamReceiver:
     def starting_offset(self) -> int:
         return self._buffer_start
 
-    def handle_frame(
-        self, frame: QuicStreamFrame
-    ) -> Optional[events.StreamDataReceived]:
+    def check_frame(self, frame: QuicStreamFrame) -> None:
         """
-        Handle a frame of received data.
+        Check the final size and update the highest offset for a frame of
+        received data, without buffering it.
+
+        This is used for streams whose receive reassembly has been disabled,
+        which still have to enforce the final size and flow-control rules.
         """
-        pos = frame.offset - self._buffer_start
         count = len(frame.data)
         frame_end = frame.offset + count
 
@@ -72,14 +85,36 @@ class QuicStreamReceiver:
         if frame_end > self.highest_offset:
             self.highest_offset = frame_end
 
+    def discard_buffered(self) -> None:
+        """
+        Discard all the data which is waiting for reassembly.
+        """
+        self._chunks.clear()
+        self._ranges = RangeSet()
+
+    def handle_frame(
+        self, frame: QuicStreamFrame
+    ) -> Optional[events.StreamDataReceived]:
+        """
+        Handle a frame of received data.
+        """
+        pos = frame.offset - self._buffer_start
+        count = len(frame.data)
+        frame_end = frame.offset + count
+
+        self.check_frame(frame)
+
         # fast path: new in-order chunk
-        if pos == 0 and count and not self._buffer:
+        if pos == 0 and count and not self._chunks:
             self._buffer_start += count
-            if frame.fin:
+            end_stream = self._buffer_start == self._final_size
+            if end_stream:
                 # all data up to the FIN has been received, we're done receiving
                 self.is_finished = True
             return events.StreamDataReceived(
-                data=frame.data, end_stream=frame.fin, stream_id=self._stream_id
+                data=frame.data,
+                end_stream=end_stream,
+                stream_id=self._stream_id,
             )
 
         # discard duplicate data
@@ -89,19 +124,24 @@ class QuicStreamReceiver:
             pos = 0
             count = len(frame.data)
 
-        # marked received range
-        if frame_end > frame.offset:
+        if count:
+            # determine the parts of the frame which have not been received
+            # yet, so that overlapping data and retransmissions are stored once
+            new_ranges = RangeSet()
+            new_ranges.add(frame.offset, frame_end)
+            for r in self._ranges:
+                new_ranges.subtract(r.start, r.stop)
+            for r in new_ranges:
+                self._chunks[r.start] = frame.data[
+                    r.start - frame.offset : r.stop - frame.offset
+                ]
+
+            # mark the whole frame as received
             self._ranges.add(frame.offset, frame_end)
 
-        # add new data
-        gap = pos - len(self._buffer)
-        if gap > 0:
-            self._buffer += bytearray(gap)
-        self._buffer[pos : pos + count] = frame.data
-
         # return data from the front of the buffer
-        data = self._pull_data()
-        end_stream = self._buffer_start == self._final_size
+        data, pulled_stop = self._pull_data()
+        end_stream = self._final_size is not None and pulled_stop == self._final_size
         if end_stream:
             # all data up to the FIN has been received, we're done receiving
             self.is_finished = True
@@ -120,6 +160,9 @@ class QuicStreamReceiver:
         """
         if self._final_size is not None and final_size != self._final_size:
             raise FinalSizeError("Cannot change final size")
+
+        # release any data waiting for reassembly
+        self.discard_buffered()
 
         # we are done receiving
         self._final_size = final_size
@@ -140,23 +183,54 @@ class QuicStreamReceiver:
         self._stop_error_code = error_code
         self.stop_pending = True
 
-    def _pull_data(self) -> bytes:
+    def stop_reassembly(self, error_code: int = QuicErrorCode.NO_ERROR) -> None:
+        """
+        Disable receive reassembly on the stream and request the peer stop
+        sending data on the QUIC stream.
+        """
+        self.discard_buffered()
+        self._reassembly_stopped = True
+        self.stop(error_code=error_code)
+
+    @property
+    def reassembly_stopped(self) -> bool:
+        """
+        Whether receive reassembly has been disabled for the stream.
+        """
+        return self._reassembly_stopped
+
+    def _pull_data(self) -> Tuple[bytes, int]:
         """
         Remove data from the front of the buffer.
+
+        Only the received ranges which are contiguous with the first byte
+        waiting for delivery are consumed; ranges separated by a gap are left
+        untouched. Returns the pulled data and the offset at which it ends.
         """
         try:
-            has_data_to_read = self._ranges[0].start == self._buffer_start
+            first = self._ranges[0]
         except IndexError:
-            has_data_to_read = False
-        if not has_data_to_read:
-            return b""
+            return b"", self._buffer_start
+        if first.start != self._buffer_start:
+            return b"", self._buffer_start
 
-        r = self._ranges.shift()
-        pos = r.stop - r.start
-        data = bytes(self._buffer[:pos])
-        del self._buffer[:pos]
-        self._buffer_start = r.stop
-        return data
+        # find how many leading ranges are contiguous with the first one
+        stop = first.stop
+        index = 1
+        while index < len(self._ranges) and self._ranges[index].start == stop:
+            stop = self._ranges[index].stop
+            index += 1
+
+        data = b"".join(
+            self._chunks.pop(offset)
+            for offset in sorted(self._chunks)
+            if offset < stop
+        )
+        # remove the consumed, contiguous ranges from the front
+        for _ in range(index):
+            self._ranges.shift()
+        self._buffer_start = stop
+        return data, stop
 
 
 class QuicStreamSender:

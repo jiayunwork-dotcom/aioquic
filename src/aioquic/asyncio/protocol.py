@@ -177,6 +177,15 @@ class QuicConnectionProtocol(asyncio.DatagramProtocol):
             reader.feed_data(event.data)
             if event.end_stream:
                 reader.feed_eof()
+        elif isinstance(event, events.StreamReassemblyLimitReached):
+            reader = self._stream_readers.get(event.stream_id, None)
+            if reader is not None:
+                reader.set_exception(
+                    BufferError(
+                        "Stream reassembly limit reached for stream "
+                        f"{event.stream_id}"
+                    )
+                )
 
     # private
 
