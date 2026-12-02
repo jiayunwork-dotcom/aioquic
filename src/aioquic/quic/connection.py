@@ -1138,6 +1138,28 @@ class QuicConnection:
         stream = self._get_or_create_stream_for_send(stream_id)
         stream.sender.write(data, end_stream=end_stream)
 
+    def _retransmit_zero_rtt(self, now: float) -> None:
+        """
+        Re-send data which was carried in 0-RTT packets after the peer
+        rejected early data.
+
+        Rejected 0-RTT packets are never decrypted or acknowledged by the
+        peer, so we immediately mark the outstanding 0-RTT packets as lost.
+        The stream delivery callbacks re-queue the exact byte ranges at
+        their original offsets; the next call to :meth:`datagrams_to_send`
+        transmits them in 1-RTT without waiting for the loss detection timer.
+        """
+        space = self._spaces[tls.Epoch.ONE_RTT]
+        zero_rtt_packets = [
+            packet
+            for packet in space.sent_packets.values()
+            if packet.packet_type == QuicPacketType.ZERO_RTT
+        ]
+        if zero_rtt_packets:
+            self._loss._on_packets_lost(
+                now=now, packets=zero_rtt_packets, space=space
+            )
+
     def stop_stream(self, stream_id: int, error_code: int) -> None:
         """
         Request termination of the receiving part of a stream.

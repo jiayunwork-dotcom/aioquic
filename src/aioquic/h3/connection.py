@@ -1,7 +1,8 @@
 import logging
 import re
+import time
 from enum import Enum, IntEnum
-from typing import Dict, FrozenSet, List, Optional, Set
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import pylsqpack
 
@@ -17,7 +18,13 @@ from aioquic.h3.events import (
 )
 from aioquic.h3.exceptions import InvalidStreamTypeError, NoAvailablePushIDError
 from aioquic.quic.connection import QuicConnection, stream_is_unidirectional
-from aioquic.quic.events import DatagramFrameReceived, QuicEvent, StreamDataReceived
+from aioquic.quic.events import (
+    ConnectionTerminated,
+    DatagramFrameReceived,
+    HandshakeCompleted,
+    QuicEvent,
+    StreamDataReceived,
+)
 from aioquic.quic.logger import QuicLoggerTrace
 
 logger = logging.getLogger("http3")
@@ -201,6 +208,16 @@ def stream_is_request_response(stream_id: int):
     return stream_id % 4 == 0
 
 
+def _copy_headers(headers: Headers) -> Headers:
+    """
+    Return an independent snapshot of a headers list so that mutating the
+    caller's list (or its pair objects) after ``send_headers`` returns cannot
+    change content which is still buffered for a guarded request. Header
+    names and values are bytes and therefore immutable.
+    """
+    return [(key, value) for key, value in headers]
+
+
 def validate_header_name(key: bytes) -> None:
     """
     Validate a header name as specified by RFC 9113 section 8.2.1.
@@ -357,6 +374,15 @@ class H3Stream:
         self.stream_type: Optional[int] = None
         self.expected_content_length: Optional[int] = None
         self.content_length: int = 0
+        # Early-request guard (see H3Connection guard_early_requests):
+        # whether the first HEADERS frame on this stream was submitted with
+        # early=True. None means the decision has not been made yet.
+        self.early: Optional[bool] = None
+        # Deferred send operations for streams whose first HEADERS were not
+        # marked early. Each item is ("headers", headers_copy, end_stream)
+        # or ("data", data, end_stream), replayed once the handshake has
+        # completed.
+        self.pending_writes: List[Tuple[str, Any, bool]] = []
 
 
 class H3Connection:
@@ -364,15 +390,37 @@ class H3Connection:
     A low-level HTTP/3 connection object.
 
     :param quic: A :class:`~aioquic.quic.connection.QuicConnection` instance.
+    :param enable_webtransport: Whether to enable WebTransport support.
+    :param guard_early_requests: On a client connection, buffer requests whose
+        first HEADERS are not marked ``early=True`` until the QUIC handshake
+        completes, so their bytes and QPACK instructions never ride 0-RTT.
+        Early-marked requests are sent immediately and may use 0-RTT when
+        the connection was resumed. This is only supported on clients; passing
+        ``True`` for a server raises :class:`ValueError`.
     """
 
-    def __init__(self, quic: QuicConnection, enable_webtransport: bool = False) -> None:
+    def __init__(
+        self,
+        quic: QuicConnection,
+        enable_webtransport: bool = False,
+        guard_early_requests: bool = False,
+    ) -> None:
         # settings
         self._max_table_capacity = 4096
         self._blocked_streams = 16
         self._enable_webtransport = enable_webtransport
 
         self._is_client = quic.configuration.is_client
+        if guard_early_requests and not self._is_client:
+            raise ValueError(
+                "guard_early_requests is only supported on the client side"
+            )
+        self._guard_early_requests = guard_early_requests
+        # Set once the guarded waiting requests have been released (or the
+        # connection has been terminated). While False, non-early streams are
+        # buffered instead of being written to the QUIC connection.
+        self._guard_released = False
+
         self._is_done = False
         self._quic = quic
         self._quic_logger: Optional[QuicLoggerTrace] = quic._quic_logger
@@ -437,7 +485,11 @@ class H3Connection:
 
         if not self._is_done:
             try:
-                if isinstance(event, StreamDataReceived):
+                if isinstance(event, HandshakeCompleted):
+                    self._handle_handshake_completed(event)
+                elif isinstance(event, ConnectionTerminated):
+                    self._handle_connection_terminated(event)
+                elif isinstance(event, StreamDataReceived):
                     stream_id = event.stream_id
                     stream = self._get_or_create_stream(stream_id)
                     if stream_is_unidirectional(stream_id):
@@ -452,6 +504,7 @@ class H3Connection:
                     return self._receive_datagram(event.data)
             except ProtocolError as exc:
                 self._is_done = True
+                self._discard_guard_pending()
                 self._quic.close(
                     error_code=exc.error_code, reason_phrase=exc.reason_phrase
                 )
@@ -530,6 +583,13 @@ class H3Connection:
         """
         Send data on the given stream.
 
+        When the ``guard_early_requests`` constructor option is enabled on a
+        client and the stream's first HEADERS were not marked
+        ``early=True``, the DATA frame (including its end marker) is buffered
+        locally and sent together with the rest of the request once the QUIC
+        handshake has completed. Streams whose first HEADERS were marked
+        ``early=True`` always send immediately.
+
         .. aioquic_transmit::
 
         :param stream_id: The stream ID on which to send the data.
@@ -541,6 +601,134 @@ class H3Connection:
         if stream.headers_send_state != HeadersState.AFTER_HEADERS:
             raise FrameUnexpected("DATA frame is not allowed in this state")
 
+        # A guarded, not-yet-released non-early stream buffers its body. The
+        # ordering and end checks above are performed at submission time, just
+        # like for an immediate send.
+        if self._guard_buffers_stream(stream) and stream.early is False:
+            stream.pending_writes.append(("data", data, end_stream))
+            return
+
+        self._send_data_frame(stream_id, data, end_stream)
+
+    def send_headers(
+        self,
+        stream_id: int,
+        headers: Headers,
+        end_stream: bool = False,
+        *,
+        early: bool = False,
+    ) -> None:
+        """
+        Send headers on the given stream.
+
+        The ``early`` keyword-only argument selects whether the request may be
+        sent immediately in 0-RTT when the QUIC connection was resumed. It is
+        only honoured when the connection was created with
+        ``guard_early_requests=True`` on a client. The decision is locked by
+        the **first** HEADERS frame on the stream: subsequent DATA frames and
+        trailer HEADERS inherit it. Passing ``early=True`` for a trailer
+        (the second HEADERS frame on a stream) raises :class:`ValueError`.
+
+        Requests whose first HEADERS use the default ``early=False`` are kept
+        entirely local (headers, body, trailers, end marker and the QPACK
+        encoder instructions they produce) until the client QUIC connection
+        emits ``HandshakeCompleted``. Stream IDs are occupied as soon as the
+        first HEADERS are accepted, and the headers are copied, so mutating
+        the ``headers`` list after the call returns cannot affect the buffered
+        content.
+
+        .. aioquic_transmit::
+
+        :param stream_id: The stream ID on which to send the headers.
+        :param headers: The HTTP headers to send.
+        :param end_stream: Whether to end the stream.
+        :param early: Whether this request may be sent in 0-RTT. Must be
+                      passed by name and only applies to the first HEADERS.
+        """
+        # check HEADERS frame is allowed
+        stream = self._get_or_create_stream(stream_id)
+        if stream.headers_send_state == HeadersState.AFTER_TRAILERS:
+            raise FrameUnexpected("HEADERS frame is not allowed in this state")
+
+        is_initial = stream.headers_send_state == HeadersState.INITIAL
+
+        # The early/late decision belongs to the first HEADERS only; trailers
+        # always follow the decision already recorded for the stream.
+        if not is_initial and early:
+            raise ValueError(
+                "early=True is only allowed on the first HEADERS frame of a "
+                "stream; DATA frames and trailers inherit the first HEADERS "
+                "decision"
+            )
+
+        # update state exactly as the unguarded path does, so that ordering
+        # and end-of-stream checks keep working while content is buffered
+        if is_initial:
+            stream.headers_send_state = HeadersState.AFTER_HEADERS
+        else:
+            stream.headers_send_state = HeadersState.AFTER_TRAILERS
+
+        if self._guard_buffers_stream(stream):
+            if is_initial:
+                # Lock the decision for the whole stream based on its first
+                # HEADERS.
+                stream.early = early
+
+            if stream.early is True:
+                # Early request: encode and transmit right away, so the bytes
+                # (and the QPACK encoder instructions) can use 0-RTT.
+                self._send_headers_frame(stream_id, headers, end_stream)
+            else:
+                # Waiting request: occupy the stream ID now, exactly as an
+                # immediate send would when it creates the QUIC stream, so
+                # that get_next_available_stream_id() advances and the ID
+                # cannot be handed out again. An empty write only creates the
+                # QUIC stream; it produces no frame or bytes.
+                self._quic.send_stream_data(stream_id, b"")
+                # Snapshot the headers and defer both the QPACK encoding and
+                # the transmission until handshake completion. This keeps its
+                # bytes, end marker and encoder instructions out of 0-RTT.
+                stream.pending_writes.append(
+                    ("headers", _copy_headers(headers), end_stream)
+                )
+        else:
+            self._send_headers_frame(stream_id, headers, end_stream)
+
+    def _guard_buffers_stream(self, stream: H3Stream) -> bool:
+        """
+        Return True when guard_early_requests is active and the guarded
+        waiting period has not ended yet.
+        """
+        return (
+            self._guard_early_requests and self._is_client and not self._guard_released
+        )
+
+    def _send_headers_frame(
+        self, stream_id: int, headers: Headers, end_stream: bool
+    ) -> None:
+        """
+        Encode and transmit a HEADERS frame (and its QPACK encoder updates).
+        """
+        frame_data = self._encode_headers(stream_id, headers)
+
+        # log frame
+        if self._quic_logger is not None:
+            self._quic_logger.log_event(
+                category="http",
+                event="frame_created",
+                data=self._quic_logger.encode_http3_headers_frame(
+                    length=len(frame_data), headers=headers, stream_id=stream_id
+                ),
+            )
+
+        self._quic.send_stream_data(
+            stream_id, encode_frame(FrameType.HEADERS, frame_data), end_stream
+        )
+
+    def _send_data_frame(self, stream_id: int, data: bytes, end_stream: bool) -> None:
+        """
+        Transmit a DATA frame.
+        """
         # log frame
         if self._quic_logger is not None:
             self._quic_logger.log_event(
@@ -555,43 +743,53 @@ class H3Connection:
             stream_id, encode_frame(FrameType.DATA, data), end_stream
         )
 
-    def send_headers(
-        self, stream_id: int, headers: Headers, end_stream: bool = False
-    ) -> None:
+    def _handle_handshake_completed(self, event: HandshakeCompleted) -> None:
         """
-        Send headers on the given stream.
+        Release all buffered non-early requests once the QUIC handshake has
+        completed.
 
-        .. aioquic_transmit::
-
-        :param stream_id: The stream ID on which to send the headers.
-        :param headers: The HTTP headers to send.
-        :param end_stream: Whether to end the stream.
+        If the peer rejected 0-RTT, the early flight was never decrypted or
+        acknowledged. We immediately re-queue its stream ranges (same stream
+        IDs and offsets) so the next ``datagrams_to_send()`` emits the early
+        request and the H3 control/QPACK streams in 1-RTT, without waiting
+        for a loss timer. When 0-RTT was accepted, early data is retransmitted
+        by the normal QUIC loss machinery as usual.
         """
-        # check HEADERS frame is allowed
-        stream = self._get_or_create_stream(stream_id)
-        if stream.headers_send_state == HeadersState.AFTER_TRAILERS:
-            raise FrameUnexpected("HEADERS frame is not allowed in this state")
+        if not self._guard_early_requests or not self._is_client:
+            return
+        if self._guard_released:
+            return
+        self._guard_released = True
 
-        frame_data = self._encode_headers(stream_id, headers)
+        # Replay buffered operations in stream creation (submission) order.
+        # Encoding now also appends the waiting requests' QPACK encoder
+        # instructions to the encoder stream, after any early instructions
+        # that were emitted at submission time.
+        for stream_id, stream in self._stream.items():
+            pending_writes = stream.pending_writes
+            if not pending_writes:
+                continue
+            stream.pending_writes = []
+            for kind, payload, end_stream in pending_writes:
+                if kind == "headers":
+                    self._send_headers_frame(stream_id, payload, end_stream)
+                else:
+                    self._send_data_frame(stream_id, payload, end_stream)
 
-        # log frame
-        if self._quic_logger is not None:
-            self._quic_logger.log_event(
-                category="http",
-                event="frame_created",
-                data=self._quic_logger.encode_http3_headers_frame(
-                    length=len(frame_data), headers=headers, stream_id=stream_id
-                ),
-            )
+        if not event.early_data_accepted:
+            self._quic._retransmit_zero_rtt(now=time.time())
 
-        # update state and send headers
-        if stream.headers_send_state == HeadersState.INITIAL:
-            stream.headers_send_state = HeadersState.AFTER_HEADERS
-        else:
-            stream.headers_send_state = HeadersState.AFTER_TRAILERS
-        self._quic.send_stream_data(
-            stream_id, encode_frame(FrameType.HEADERS, frame_data), end_stream
-        )
+    def _handle_connection_terminated(self, event: ConnectionTerminated) -> None:
+        """
+        Drop all buffered requests when the QUIC connection is terminated
+        before the guarded content was released.
+        """
+        self._guard_released = True
+        self._discard_guard_pending()
+
+    def _discard_guard_pending(self) -> None:
+        for stream in self._stream.values():
+            stream.pending_writes.clear()
 
     @property
     def received_settings(self) -> Optional[Dict[int, int]]:

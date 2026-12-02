@@ -14,6 +14,154 @@ Connection
         :members:
 
 
+Sending requests in 0-RTT
+--------------------------
+
+When a QUIC connection is resumed from a session ticket that allows early
+data, a client may send some HTTP/3 requests inside 0-RTT packets, while
+other requests must wait until the TLS handshake completes. By default
+``H3Connection`` sends every request immediately, exactly as in earlier
+releases. Pass ``guard_early_requests=True`` to opt in to per-request
+control of early data:
+
+.. code-block:: python
+
+    h3 = H3Connection(quic, guard_early_requests=True)
+
+The flag is only supported on a client connection; constructing an
+``H3Connection`` for a server with ``guard_early_requests=True`` raises
+:class:`ValueError`.
+
+The ``early`` keyword-only argument of
+:meth:`H3Connection.send_headers` marks a request as allowed to go out in
+0-RTT. It must be passed by name and the decision is locked by the **first**
+HEADERS frame on the stream:
+
+.. code-block:: python
+
+    stream_id = quic.get_next_available_stream_id()
+    h3.send_headers(
+        stream_id,
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/fast"),
+        ],
+        early=True,
+    )
+    h3.send_data(stream_id, b"", end_stream=True)
+
+Every later call on the same stream -- :meth:`H3Connection.send_data` and
+the trailer ``send_headers`` call -- follows the decision made by the first
+HEADERS. Passing ``early=True`` to a trailer HEADERS call raises
+:class:`ValueError`.
+
+Requests submitted with the default ``early=False`` are *guarded*. The
+application may hand over their complete headers, body and trailers up
+front, even before the handshake finishes:
+
+.. code-block:: python
+
+    stream_id = quic.get_next_available_stream_id()
+    h3.send_headers(stream_id, request_headers)  # early defaults to False
+    h3.send_data(stream_id, body, end_stream=False)
+    h3.send_headers(stream_id, trailer_headers, end_stream=True)
+
+When the first HEADERS are accepted the stream ID is occupied, the headers
+are copied (so mutating the list after the call returns cannot change the
+buffered request), and the usual ordering and end-of-stream checks apply.
+The request bytes, the end marker and the QPACK encoder instructions caused
+by its headers are all kept out of 0-RTT: QPACK encoding is deferred too,
+so the shared encoder stream never carries instructions for a guarded
+request before it is released. A guarded request submitted before an early
+request does not prevent the later early stream from being transmitted as
+soon as the transport allows.
+
+Guarded content is released automatically when the client QUIC connection
+emits a :class:`~aioquic.quic.events.HandshakeCompleted` event, which the
+application already forwards to :meth:`H3Connection.handle_event` (the
+asyncio integration does this for you). If the handshake succeeds but the
+peer rejects 0-RTT (``HandshakeCompleted.early_data_accepted`` is false), the
+early request and the HTTP/3 control and QPACK streams needed to receive it
+are immediately re-queued at their original stream IDs and offsets, so the
+next ``datagrams_to_send()`` emits them in 1-RTT without waiting for the
+loss timer. If 0-RTT is accepted, the already sent early data is
+retransmitted by the normal QUIC loss machinery. If the handshake fails or
+the connection is terminated first, all buffered guarded content is
+discarded.
+
+The application does not need to forward any additional events or
+re-submit requests: driving ``receive_datagram`` and
+``datagrams_to_send`` (and pumping QUIC events through
+``H3Connection.handle_event`` as usual) is sufficient. After fragmentation
+and any retransmission, the server HTTP layer delivers each request's
+headers, body and trailers in order, with every content delivered once.
+
+The following sketch shows the typical session-resumption flow with the
+low-level API (the asyncio integration forwards QUIC events to
+``H3Connection`` for you):
+
+.. code-block:: python
+
+    import time
+    from aioquic.h3.connection import H3Connection
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+
+    saved_ticket = None
+
+    def on_new_session_ticket(ticket):
+        # Persist the ticket (aioquic.tls.SessionTicket) for the next
+        # connection, e.g. in memory or in a cache.
+        global saved_ticket
+        saved_ticket = ticket
+
+    # 1. Prime a session ticket with a first, fully handshaken connection.
+    configuration = QuicConfiguration(is_client=True, alpn_protocols=["h3"])
+    quic = QuicConnection(
+        configuration=configuration,
+        session_ticket_handler=on_new_session_ticket,
+    )
+    quic.connect(("example.com", 443), now=time.time())
+    # Drive quic.receive_datagram() / quic.datagrams_to_send() until the
+    # handshake completes and the NewSessionTicket is delivered.
+
+    # 2. Open a resumed connection and create the guarded H3 client.
+    configuration = QuicConfiguration(
+        is_client=True,
+        alpn_protocols=["h3"],
+        session_ticket=saved_ticket,
+    )
+    quic = QuicConnection(configuration=configuration)
+    quic.connect(("example.com", 443), now=time.time())
+    h3 = H3Connection(quic, guard_early_requests=True)
+
+    # One request may ride 0-RTT ...
+    early_id = quic.get_next_available_stream_id()
+    h3.send_headers(early_id, early_headers, early=True)
+    h3.send_data(early_id, b"", end_stream=True)
+
+    # ... the rest wait for HandshakeCompleted, but can be submitted now.
+    waiting_id = quic.get_next_available_stream_id()
+    h3.send_headers(waiting_id, waiting_headers)
+    h3.send_data(waiting_id, request_body, end_stream=True)
+
+    # The application loop only touches the QUIC connection and forwards
+    # every QUIC event to the H3 connection:
+    #
+    #   for data, addr in quic.datagrams_to_send(now=time.time()):
+    #       udp_socket.sendto(data, addr)
+    #   ...
+    #   quic.receive_datagram(data, addr, now=time.time())
+    #   while True:
+    #       event = quic.next_event()
+    #       if event is None:
+    #           break
+    #       for http_event in h3.handle_event(event):
+    #           ... handle HeadersReceived / DataReceived ...
+
+
 Events
 ------
 
