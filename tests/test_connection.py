@@ -1,9 +1,11 @@
 import binascii
 import contextlib
 import io
+import tempfile
 import time
 from typing import List, Tuple
 from unittest import TestCase, skipIf
+from unittest.mock import patch
 
 from aioquic import tls
 from aioquic.buffer import UINT_VAR_MAX, Buffer, encode_uint_var
@@ -20,7 +22,7 @@ from aioquic.quic.connection import (
     QuicReceiveContext,
 )
 from aioquic.quic.crypto import CryptoPair
-from aioquic.quic.logger import QuicLogger
+from aioquic.quic.logger import QuicFileLogger, QuicLogger
 from aioquic.quic.packet import (
     QuicErrorCode,
     QuicFrameType,
@@ -339,6 +341,70 @@ class QuicConnectionTest(TestCase):
             # check server log
             server_log = server.configuration.quic_logger.to_dict()
             self.assertGreater(len(server_log["traces"][0]["events"]), 20)
+
+    def test_connect_qlog_write_failure_then_retry(self):
+        with tempfile.TemporaryDirectory() as dirpath:
+            client_logger = QuicFileLogger(dirpath, preserve_traces=True)
+            server_logger = QuicFileLogger(dirpath, preserve_traces=True)
+            with client_and_server(
+                client_options={"quic_logger": client_logger},
+                server_options={"quic_logger": server_logger},
+            ) as (client, server):
+                self.check_handshake(client=client, server=server)
+
+                # make the end-of-trace writes fail for both endpoints
+                def failing_replace(src, dst):
+                    raise OSError("disk full")
+
+                client.close()
+                server.close()
+                self.assertEqual(transfer(client, server), 1)
+
+                with patch("aioquic.quic.logger.os.replace", failing_replace):
+                    client.handle_timer(client.get_timer())
+                    server.handle_timer(server.get_timer())
+
+                # the ConnectionTerminated events are still delivered
+                self.assertEqual(
+                    type(client.next_event()), events.ConnectionTerminated
+                )
+                self.assertIsNone(client.next_event())
+                self.assertEqual(
+                    type(server.next_event()), events.ConnectionTerminated
+                )
+                self.assertIsNone(server.next_event())
+
+                # nothing readable was saved while writes were failing
+                odcid = client.original_destination_connection_id
+                self.assertEqual(client_logger.read_traces(odcid)["traces"], [])
+
+                # retrying with no pending trace returns False
+                self.assertFalse(client.retry_qlog())
+
+                # a failed retry raises OSError and can be attempted again
+                with patch(
+                    "aioquic.quic.logger.os.replace", failing_replace
+                ):
+                    with self.assertRaises(OSError):
+                        client.retry_qlog()
+
+                # once the directory is writable again both traces are saved
+                self.assertTrue(client.retry_qlog())
+                self.assertTrue(server.retry_qlog())
+                self.assertFalse(client.retry_qlog())
+                self.assertFalse(server.retry_qlog())
+
+                data = client_logger.read_traces(odcid)
+                self.assertEqual(len(data["traces"]), 2)
+                self.assertEqual(
+                    [trace["vantage_point"]["type"] for trace in data["traces"]],
+                    ["client", "server"],
+                )
+
+                # retrying does not produce a duplicate
+                self.assertEqual(
+                    len(client_logger.read_traces(odcid)["traces"]), 2
+                )
 
     def test_connect_with_alpn(self):
         with client_and_server(

@@ -3,6 +3,7 @@ import binascii
 import contextlib
 import random
 import socket
+import tempfile
 from unittest import TestCase, skipIf
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.asyncio.server import serve
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.logger import QuicLogger
+from aioquic.quic.logger import QuicFileLogger, QuicLogger
 from cryptography.hazmat.primitives import serialization
 
 from .utils import (
@@ -456,6 +457,57 @@ class HighLevelTest(TestCase):
         )
         server.datagram_received(binascii.unhexlify("c00000000080"), ("1.2.3.4", 1234))
         server.close()
+
+    @asynctest
+    async def test_qlog_write_failure_wait_closed(self):
+        with tempfile.TemporaryDirectory() as dirpath:
+            quic_logger = QuicFileLogger(dirpath, preserve_traces=True)
+
+            def failing_replace(src, dst):
+                raise OSError("disk full")
+
+            server_configuration = QuicConfiguration(
+                is_client=False, quic_logger=quic_logger
+            )
+            server_configuration.load_cert_chain(SERVER_CERTFILE, SERVER_KEYFILE)
+            async with self.run_server(
+                configuration=server_configuration
+            ) as server_port:
+                configuration = QuicConfiguration(
+                    is_client=True, quic_logger=QuicFileLogger(dirpath)
+                )
+                configuration.load_verify_locations(cafile=SERVER_CACERTFILE)
+                async with connect(
+                    self.server_host, server_port, configuration=configuration
+                ) as client:
+                    await client.wait_connected()
+                    reader, writer = await client.create_stream()
+                    writer.write(b"ping")
+                    writer.write_eof()
+                    self.assertEqual(await reader.read(), b"gnip")
+
+                    # make the client's end-of-trace write fail
+                    with patch(
+                        "aioquic.quic.logger.os.replace", failing_replace
+                    ):
+                        client.close()
+                        # wait_closed() must still complete
+                        await asyncio.wait_for(client.wait_closed(), timeout=5)
+
+                # the failed trace can be saved later
+                quic = client._quic
+                with self.assertRaises(OSError):
+                    with patch(
+                        "aioquic.quic.logger.os.replace", failing_replace
+                    ):
+                        quic.retry_qlog()
+                self.assertTrue(quic.retry_qlog())
+                self.assertFalse(quic.retry_qlog())
+
+                odcid = quic.original_destination_connection_id
+                self.assertEqual(
+                    len(quic_logger.read_traces(odcid)["traces"]), 1
+                )
 
     @asynctest
     async def test_combined_key(self):

@@ -27,6 +27,9 @@ Configuration
     .. autoclass:: QuicLogger
         :members:
 
+    .. autoclass:: QuicFileLogger
+        :members:
+
 Events
 ------
 

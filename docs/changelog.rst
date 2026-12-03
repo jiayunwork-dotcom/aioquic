@@ -15,6 +15,17 @@ Changelog
   `wait_connected=False` to :meth:`~aioquic.asyncio.connect`.
 * Add command-line arguments to the `http3_client` example for client
   certificates and negotiating QUIC Version 2.
+* Add a `preserve_traces` option to
+  :class:`~aioquic.quic.logger.QuicFileLogger` so that several connections or
+  processes, including both endpoints of a connection, can write their qlog
+  traces to the same directory without overwriting each other. Saved traces
+  can be read back with
+  :meth:`~aioquic.quic.logger.QuicFileLogger.read_traces`.
+* Make :class:`~aioquic.quic.connection.QuicConnection` tolerate an
+  :class:`OSError` raised while saving the qlog trace on close: the
+  :class:`~aioquic.quic.events.ConnectionTerminated` event is still delivered
+  and the trace can be saved later with
+  :meth:`~aioquic.quic.connection.QuicConnection.retry_qlog`.
 
 1.1.0
 -----

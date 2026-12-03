@@ -347,6 +347,8 @@ class QuicConnection:
         self._peer_retire_prior_to = 0
         self._peer_token = configuration.token
         self._quic_logger: Optional[QuicLoggerTrace] = None
+        # a trace whose end-of-trace write failed and can be retried later
+        self._pending_quic_logger: Optional[QuicLoggerTrace] = None
         self._remote_ack_delay_exponent = 3
         self._remote_active_connection_id_limit = 2
         self._remote_initial_source_connection_id: Optional[bytes] = None
@@ -731,6 +733,28 @@ class QuicConnection:
             return self._events.popleft()
         except IndexError:
             return None
+
+    def retry_qlog(self) -> bool:
+        """
+        Retry saving the qlog trace when the end-of-trace write failed.
+
+        When the logger raises an :class:`OSError` as the connection is closed,
+        the :class:`ConnectionTerminated` event is still delivered and the
+        trace is retained instead of being lost. Call this method to attempt
+        saving the retained trace again, for instance once the output directory
+        is writable again.
+
+        :returns: ``True`` if a pending trace was saved successfully, ``False``
+                  if there is no trace waiting to be saved.
+        :raises OSError: if saving the trace fails again; the trace is kept and
+                         can be retried with another call.
+        """
+        if self._pending_quic_logger is None:
+            return False
+        trace = self._pending_quic_logger
+        self._configuration.quic_logger.end_trace(trace)
+        self._pending_quic_logger = None
+        return True
 
     def _idle_timeout(self) -> float:
         # RFC 9000 section 10.1
@@ -1293,10 +1317,16 @@ class QuicConnection:
         self._events.append(self._close_event)
         self._set_state(QuicConnectionState.TERMINATED)
 
-        # signal log end
+        # signal log end. A failure to persist the trace must not prevent the
+        # ConnectionTerminated event from being delivered: the trace is kept
+        # aside so it can be saved later with retry_qlog().
         if self._quic_logger is not None:
-            self._configuration.quic_logger.end_trace(self._quic_logger)
+            trace = self._quic_logger
             self._quic_logger = None
+            try:
+                self._configuration.quic_logger.end_trace(trace)
+            except OSError:
+                self._pending_quic_logger = trace
 
     def _connect(self, now: float) -> None:
         """
